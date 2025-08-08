@@ -1,18 +1,36 @@
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RecordWildCards #-}
 
 module Language.LSP.Server.Control (
   -- * Running
-  runServer,
   runServerWith,
-  runServerWithHandles,
+  runServerWithConfig,
+  ServerConfig (..),
   LspServerLog (..),
+
+  -- ** Using standard 'IO' 'Handle's
+  runServer,
+
+  -- ** Using 'Handle's
+  runServerWithHandles,
+  prependHeader,
+  parseHeaders,
+
+  -- ** Using websockets
+  WebsocketConfig (..),
+  withWebsocket,
+  runServerWithWebsocket,
+  withWebsocketRunServer,
 ) where
 
 import Colog.Core (LogAction (..), Severity (..), WithSeverity (..), (<&))
 import Colog.Core qualified as L
 import Control.Applicative ((<|>))
 import Control.Concurrent
+import Control.Concurrent.Async
 import Control.Concurrent.STM.TChan
+import Control.Exception (finally)
 import Control.Monad
 import Control.Monad.IO.Class
 import Control.Monad.STM
@@ -31,6 +49,7 @@ import Language.LSP.Protocol.Message
 import Language.LSP.Server.Core
 import Language.LSP.Server.Processing qualified as Processing
 import Language.LSP.VFS
+import Network.WebSockets qualified as WS
 import Prettyprinter
 import System.IO
 
@@ -42,7 +61,16 @@ data LspServerLog
   | Starting
   | ParsedMsg T.Text
   | SendMsg TL.Text
+  | WebsocketLog WebsocketLog
   deriving (Show)
+
+data WebsocketLog
+  = WebsocketNewConnection
+  | WebsocketConnectionClosed
+  | WebsocketPing
+  | WebsocketIncomingRequest
+  | WebsocketOutgoingResponse
+  deriving stock (Show)
 
 instance Pretty LspServerLog where
   pretty (LspProcessingLog l) = pretty l
@@ -60,6 +88,15 @@ instance Pretty LspServerLog where
   pretty Starting = "Starting server"
   pretty (ParsedMsg msg) = "---> " <> pretty msg
   pretty (SendMsg msg) = "<--2-- " <> pretty msg
+  pretty (WebsocketLog msg) = "Websocket:" <+> pretty msg
+
+instance Pretty WebsocketLog where
+  pretty l = case l of
+    WebsocketPing -> "Ping"
+    WebsocketNewConnection -> "New connection established"
+    WebsocketIncomingRequest -> "Received request"
+    WebsocketConnectionClosed -> "Closed connection to client"
+    WebsocketOutgoingResponse -> "Sent response"
 
 -- ---------------------------------------------------------------------
 
@@ -116,6 +153,9 @@ runServerWithHandles ioLogger logger hin hout serverDefinition = do
 
 {- | Starts listening and sending requests and responses
  using the specified I/O.
+
+ Assumes that the client sends (and wants to receive) the Content-Length
+ header. If you do not want this to be the case, use 'runServerWithConfig'
 -}
 runServerWith ::
   -- | The logger to use outside the main body of the server where we can't assume the ability to send messages.
@@ -128,15 +168,39 @@ runServerWith ::
   (BSL.ByteString -> IO ()) ->
   ServerDefinition config ->
   IO Int -- exit code
-runServerWith ioLogger logger clientIn clientOut serverDefinition = do
+runServerWith ioLogger lspLogger inwards outwards =
+  runServerWithConfig ServerConfig{prepareOutwards = prependHeader, parseInwards = parseHeaders, ..}
+
+-- ---------------------------------------------------------------------
+
+data ServerConfig config = ServerConfig
+  { ioLogger :: LogAction IO (WithSeverity LspServerLog)
+  -- ^ The logger to use outside the main body of the server where we can't assume the ability to send messages.
+  , lspLogger :: LogAction (LspM config) (WithSeverity LspServerLog)
+  -- ^ The logger to use once the server has started and can successfully send messages.
+  , inwards :: IO BS.StrictByteString
+  -- ^ Client input.
+  , outwards :: BSL.LazyByteString -> IO ()
+  -- ^ Function to provide output to.
+  , prepareOutwards :: BSL.LazyByteString -> BSL.LazyByteString
+  -- ^ how to prepare an outgoing response for sending. This can be used, to e.g. prepend the Content-Length header, c.f. 'prependHeader'
+  , parseInwards :: Attoparsec.Parser BS.StrictByteString
+  -- ^ how to parse the input. This can be used to consume the Content-Length and Content-Type headers, c.f. 'parseHeaders'
+  }
+
+runServerWithConfig ::
+  ServerConfig config ->
+  ServerDefinition config ->
+  IO Int
+runServerWithConfig ServerConfig{..} serverDefinition = do
   ioLogger <& Starting `WithSeverity` Info
 
   cout <- atomically newTChan :: IO (TChan J.Value)
-  _rhpid <- forkIO $ sendServer ioLogger cout clientOut
+  _rhpid <- forkIO $ sendServer ioLogger cout outwards prepareOutwards
 
   let sendMsg msg = atomically $ writeTChan cout $ J.toJSON msg
 
-  ioLoop ioLogger logger clientIn serverDefinition emptyVFS sendMsg
+  ioLoop ioLogger lspLogger inwards parseInwards serverDefinition emptyVFS sendMsg
 
   return 1
 
@@ -147,11 +211,12 @@ ioLoop ::
   LogAction IO (WithSeverity LspServerLog) ->
   LogAction (LspM config) (WithSeverity LspServerLog) ->
   IO BS.ByteString ->
+  Attoparsec.Parser BS.StrictByteString ->
   ServerDefinition config ->
   VFS ->
   (FromServerMessage -> IO ()) ->
   IO ()
-ioLoop ioLogger logger clientIn serverDefinition vfs sendMsg = do
+ioLoop ioLogger logger clientIn parser serverDefinition vfs sendMsg = do
   minitialize <- parseOne ioLogger clientIn (parse parser "")
   case minitialize of
     Nothing -> pure ()
@@ -177,25 +242,6 @@ ioLoop ioLogger logger clientIn serverDefinition vfs sendMsg = do
         Just (msg, remainder) -> do
           Processing.processMessage pLogger $ BSL.fromStrict msg
           go (parse parser remainder)
-
-  parser = do
-    try contentType <|> return ()
-    len <- contentLength
-    try contentType <|> return ()
-    _ <- string _ONE_CRLF
-    Attoparsec.take len
-
-  contentLength = do
-    _ <- string "Content-Length: "
-    len <- decimal
-    _ <- string _ONE_CRLF
-    return len
-
-  contentType = do
-    _ <- string "Content-Type: "
-    skipWhile (/= '\r')
-    _ <- string _ONE_CRLF
-    return ()
 
 parseOne ::
   MonadIO m =>
@@ -224,21 +270,15 @@ parseOne logger clientIn = go
 -- ---------------------------------------------------------------------
 
 -- | Simple server to make sure all output is serialised
-sendServer :: LogAction IO (WithSeverity LspServerLog) -> TChan J.Value -> (BSL.ByteString -> IO ()) -> IO ()
-sendServer _logger msgChan clientOut = do
+sendServer :: LogAction IO (WithSeverity LspServerLog) -> TChan J.Value -> (BSL.LazyByteString -> IO ()) -> (BSL.LazyByteString -> BSL.LazyByteString) -> IO ()
+sendServer _logger msgChan clientOut prepareMessage = do
   forever $ do
     msg <- atomically $ readTChan msgChan
 
     -- We need to make sure we only send over the content of the message,
     -- and no other tags/wrapper stuff
     let str = J.encode msg
-
-    let out =
-          BSL.concat
-            [ TL.encodeUtf8 $ TL.pack $ "Content-Length: " ++ show (BSL.length str)
-            , BSL.fromStrict _TWO_CRLF
-            , str
-            ]
+    let out = prepareMessage str
 
     clientOut out
 
@@ -246,7 +286,184 @@ sendServer _logger msgChan clientOut = do
 -- This can lead to infinite recursion in logging, see https://github.com/haskell/lsp/issues/447
 -- logger <& SendMsg (TL.decodeUtf8 str) `WithSeverity` Debug
 
-_ONE_CRLF :: BS.ByteString
+-- | prepend a Content-Length header to the given message
+prependHeader :: BSL.LazyByteString -> BSL.LazyByteString
+prependHeader str =
+  BSL.concat
+    [ TL.encodeUtf8 $ TL.pack $ "Content-Length: " ++ show (BSL.length str)
+    , BSL.fromStrict _TWO_CRLF
+    , str
+    ]
+
+{- | parse Content-Length and Content-Type headers and then consume
+  input with length of the Content-Length
+-}
+parseHeaders :: Attoparsec.Parser BS.StrictByteString
+parseHeaders = do
+  try contentType <|> return ()
+  len <- contentLength
+  try contentType <|> return ()
+  _ <- string _ONE_CRLF
+  Attoparsec.take len
+ where
+  contentLength = do
+    _ <- string "Content-Length: "
+    len <- decimal
+    _ <- string _ONE_CRLF
+    return len
+
+  contentType = do
+    _ <- string "Content-Type: "
+    skipWhile (/= '\r')
+    _ <- string _ONE_CRLF
+    return ()
+
+_ONE_CRLF :: BS.StrictByteString
 _ONE_CRLF = "\r\n"
-_TWO_CRLF :: BS.ByteString
+_TWO_CRLF :: BS.StrictByteString
 _TWO_CRLF = "\r\n\r\n"
+
+-- ---------------------------------------------------------------------
+-- Websocket support
+-- ---------------------------------------------------------------------
+
+-- | 'host' and 'port' of the websocket server to set up
+data WebsocketConfig = WebsocketConfig
+  { host :: !String
+  -- ^ the host of the websocket server, e.g. @"localhost"@
+  , port :: !Int
+  -- ^ the port of the websocket server, e.g. @8080@
+  }
+
+{- | Set up a websocket server and run the LSP server on it.
+     Each websocket connection gets its own server instance.
+     This function blocks until the websocket server is shut down.
+
+     This is a simpler API when you have a single 'ServerDefinition' for all connections.
+-}
+runServerWithWebsocket ::
+  -- | The logger to use outside the main body of the server
+  LogAction IO (WithSeverity LspServerLog) ->
+  -- | The logger to use once the server has started
+  LogAction (LspM config) (WithSeverity LspServerLog) ->
+  -- | Websocket configuration
+  WebsocketConfig ->
+  -- | Server definition
+  ServerDefinition config ->
+  IO ()
+runServerWithWebsocket ioLogger lspLogger wsConf serverDefinition =
+  withWebsocketRunServer wsConf (\f -> f serverDefinition) ioLogger lspLogger
+
+{- | Set up a websocket server and run the LSP server on it.
+     Each websocket connection gets its own server instance.
+
+     This API allows you to create a fresh 'ServerDefinition' per connection,
+     which is useful if you need connection-specific state or configuration.
+-}
+withWebsocketRunServer ::
+  -- | Configuration for the websocket
+  WebsocketConfig ->
+  -- | How to set up a new 'ServerDefinition' for a specific connection.
+  --   This is passed as CPS'd 'IO' to allow for setting up (and cleaning up)
+  --   a server per websocket connection
+  ((ServerDefinition config -> IO Int) -> IO Int) ->
+  -- | The 'IO' logger
+  LogAction IO (WithSeverity LspServerLog) ->
+  -- | The logger that logs in 'LspM' to the client
+  LogAction (LspM config) (WithSeverity LspServerLog) ->
+  IO ()
+withWebsocketRunServer wsConf withLspDefinition ioLogger lspLogger =
+  withWebsocket ioLogger wsConf $ \conn -> do
+    _ <- withLspDefinition $ \lspDefinition -> do
+      ioLogger <& Starting `WithSeverity` Info
+
+      cout <- atomically newTChan :: IO (TChan J.Value)
+      let sendMsg msg = atomically $ writeTChan cout $ J.toJSON msg
+
+      -- Start the output thread that sends messages over websocket
+      let wsLogger = L.cmap (fmap WebsocketLog) ioLogger
+      withAsync (sendServerWebsocket wsLogger cout conn) $ \_sendAsync -> do
+        -- Run the main message loop
+        wsMessageLoop ioLogger lspLogger conn lspDefinition emptyVFS sendMsg
+        return 1
+    return ()
+
+{- | Set up a websocket server and call the continuation with each connection.
+     The continuation is called once per websocket connection.
+-}
+withWebsocket ::
+  -- | The logger
+  LogAction IO (WithSeverity LspServerLog) ->
+  -- | The configuration of the websocket server
+  WebsocketConfig ->
+  -- | Continuation to invoke for each connection
+  (WS.Connection -> IO ()) ->
+  IO ()
+withWebsocket logger conf handler = do
+  let wsLogger = L.cmap (fmap WebsocketLog) logger
+
+  WS.runServer (host conf) (port conf) $ \pending -> do
+    conn <- WS.acceptRequest pending
+    wsLogger <& WebsocketNewConnection `WithSeverity` Debug
+
+    WS.withPingThread conn 30 (wsLogger <& WebsocketPing `WithSeverity` Debug) $ do
+      handler conn
+        `finally` (wsLogger <& WebsocketConnectionClosed `WithSeverity` Debug)
+
+{- | Message loop for websocket connections.
+     Unlike the standard ioLoop, this doesn't use Attoparsec streaming,
+     because websockets already provide message boundaries.
+-}
+wsMessageLoop ::
+  forall config.
+  LogAction IO (WithSeverity LspServerLog) ->
+  LogAction (LspM config) (WithSeverity LspServerLog) ->
+  WS.Connection ->
+  ServerDefinition config ->
+  VFS ->
+  (FromServerMessage -> IO ()) ->
+  IO ()
+wsMessageLoop ioLogger lspLogger conn serverDefinition vfs sendMsg = do
+  -- Receive the initialize message
+  initMsg <- WS.receiveData conn
+  wsLoggerIO <& WebsocketIncomingRequest `WithSeverity` Debug
+
+  case J.eitherDecode initMsg of
+    Left err -> ioLogger <& DecodeInitializeError err `WithSeverity` Error
+    Right initialize -> do
+      let pioLogger = L.cmap (fmap LspProcessingLog) ioLogger
+
+      mInitResp <- Processing.initializeRequestHandler pioLogger serverDefinition vfs sendMsg initialize
+      case mInitResp of
+        Nothing -> pure ()
+        Just env -> runLspT env $ loop
+ where
+  wsLoggerIO = L.cmap (fmap WebsocketLog) ioLogger
+  pLogger = L.cmap (fmap LspProcessingLog) lspLogger
+
+  loop :: LspM config ()
+  loop = do
+    -- Receive a complete message from websocket
+    msg <- liftIO $ do
+      bs <- WS.receiveData conn
+      wsLoggerIO <& WebsocketIncomingRequest `WithSeverity` Debug
+      return bs
+
+    -- Process the message
+    Processing.processMessage pLogger msg
+
+    -- Continue the loop
+    loop
+
+-- | Send server output over websocket (without Content-Length headers)
+sendServerWebsocket ::
+  LogAction IO (WithSeverity WebsocketLog) ->
+  TChan J.Value ->
+  WS.Connection ->
+  IO ()
+sendServerWebsocket logger msgChan conn = do
+  forever $ do
+    msg <- atomically $ readTChan msgChan
+    let str = J.encode msg
+    logger <& WebsocketOutgoingResponse `WithSeverity` Debug
+    WS.sendTextData conn str
