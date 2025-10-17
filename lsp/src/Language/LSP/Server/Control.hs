@@ -20,7 +20,6 @@ module Language.LSP.Server.Control (
   -- ** Using websockets
   WebsocketConfig (..),
   withWebsocket,
-  runServerWithWebsocket,
   withWebsocketRunServer,
 ) where
 
@@ -269,64 +268,6 @@ parseOne logger clientIn = go
 
 -- ---------------------------------------------------------------------
 
--- | Simple server to make sure all output is serialised
-sendServer :: LogAction IO (WithSeverity LspServerLog) -> TChan J.Value -> (BSL.LazyByteString -> IO ()) -> (BSL.LazyByteString -> BSL.LazyByteString) -> IO ()
-sendServer _logger msgChan clientOut prepareMessage = do
-  forever $ do
-    msg <- atomically $ readTChan msgChan
-
-    -- We need to make sure we only send over the content of the message,
-    -- and no other tags/wrapper stuff
-    let str = J.encode msg
-    let out = prepareMessage str
-
-    clientOut out
-
--- TODO: figure out how to re-enable
--- This can lead to infinite recursion in logging, see https://github.com/haskell/lsp/issues/447
--- logger <& SendMsg (TL.decodeUtf8 str) `WithSeverity` Debug
-
--- | prepend a Content-Length header to the given message
-prependHeader :: BSL.LazyByteString -> BSL.LazyByteString
-prependHeader str =
-  BSL.concat
-    [ TL.encodeUtf8 $ TL.pack $ "Content-Length: " ++ show (BSL.length str)
-    , BSL.fromStrict _TWO_CRLF
-    , str
-    ]
-
-{- | parse Content-Length and Content-Type headers and then consume
-  input with length of the Content-Length
--}
-parseHeaders :: Attoparsec.Parser BS.StrictByteString
-parseHeaders = do
-  try contentType <|> return ()
-  len <- contentLength
-  try contentType <|> return ()
-  _ <- string _ONE_CRLF
-  Attoparsec.take len
- where
-  contentLength = do
-    _ <- string "Content-Length: "
-    len <- decimal
-    _ <- string _ONE_CRLF
-    return len
-
-  contentType = do
-    _ <- string "Content-Type: "
-    skipWhile (/= '\r')
-    _ <- string _ONE_CRLF
-    return ()
-
-_ONE_CRLF :: BS.StrictByteString
-_ONE_CRLF = "\r\n"
-_TWO_CRLF :: BS.StrictByteString
-_TWO_CRLF = "\r\n\r\n"
-
--- ---------------------------------------------------------------------
--- Websocket support
--- ---------------------------------------------------------------------
-
 -- | 'host' and 'port' of the websocket server to set up
 data WebsocketConfig = WebsocketConfig
   { host :: !String
@@ -335,31 +276,28 @@ data WebsocketConfig = WebsocketConfig
   -- ^ the port of the websocket server, e.g. @8080@
   }
 
-{- | Set up a websocket server and run the LSP server on it.
-     Each websocket connection gets its own server instance.
-     This function blocks until the websocket server is shut down.
-
-     This is a simpler API when you have a single 'ServerDefinition' for all connections.
+{- | Set up a websocket server and call the continuation with each connection.
+     The continuation is called once per websocket connection.
 -}
-runServerWithWebsocket ::
-  -- | The logger to use outside the main body of the server
+withWebsocket ::
+  -- | The logger
   LogAction IO (WithSeverity LspServerLog) ->
-  -- | The logger to use once the server has started
-  LogAction (LspM config) (WithSeverity LspServerLog) ->
-  -- | Websocket configuration
+  -- | The configuration of the websocket server
   WebsocketConfig ->
-  -- | Server definition
-  ServerDefinition config ->
+  -- | Continuation to invoke for each connection
+  (WS.Connection -> IO ()) ->
   IO ()
-runServerWithWebsocket ioLogger lspLogger wsConf serverDefinition =
-  withWebsocketRunServer wsConf (\f -> f serverDefinition) ioLogger lspLogger
+withWebsocket logger conf handler = do
+  let wsLogger = L.cmap (fmap WebsocketLog) logger
 
-{- | Set up a websocket server and run the LSP server on it.
-     Each websocket connection gets its own server instance.
+  WS.runServer (host conf) (port conf) $ \pending -> do
+    conn <- WS.acceptRequest pending
+    wsLogger <& WebsocketNewConnection `WithSeverity` Debug
 
-     This API allows you to create a fresh 'ServerDefinition' per connection,
-     which is useful if you need connection-specific state or configuration.
--}
+    WS.withPingThread conn 30 (wsLogger <& WebsocketPing `WithSeverity` Debug) $ do
+      handler conn
+        `finally` (wsLogger <& WebsocketConnectionClosed `WithSeverity` Debug)
+
 withWebsocketRunServer ::
   -- | Configuration for the websocket
   WebsocketConfig ->
@@ -387,28 +325,6 @@ withWebsocketRunServer wsConf withLspDefinition ioLogger lspLogger =
         wsMessageLoop ioLogger lspLogger conn lspDefinition emptyVFS sendMsg
         return 1
     return ()
-
-{- | Set up a websocket server and call the continuation with each connection.
-     The continuation is called once per websocket connection.
--}
-withWebsocket ::
-  -- | The logger
-  LogAction IO (WithSeverity LspServerLog) ->
-  -- | The configuration of the websocket server
-  WebsocketConfig ->
-  -- | Continuation to invoke for each connection
-  (WS.Connection -> IO ()) ->
-  IO ()
-withWebsocket logger conf handler = do
-  let wsLogger = L.cmap (fmap WebsocketLog) logger
-
-  WS.runServer (host conf) (port conf) $ \pending -> do
-    conn <- WS.acceptRequest pending
-    wsLogger <& WebsocketNewConnection `WithSeverity` Debug
-
-    WS.withPingThread conn 30 (wsLogger <& WebsocketPing `WithSeverity` Debug) $ do
-      handler conn
-        `finally` (wsLogger <& WebsocketConnectionClosed `WithSeverity` Debug)
 
 {- | Message loop for websocket connections.
      Unlike the standard ioLoop, this doesn't use Attoparsec streaming,
@@ -467,3 +383,59 @@ sendServerWebsocket logger msgChan conn = do
     let str = J.encode msg
     logger <& WebsocketOutgoingResponse `WithSeverity` Debug
     WS.sendTextData conn str
+
+-- ---------------------------------------------------------------------
+
+-- | Simple server to make sure all output is serialised
+sendServer :: LogAction IO (WithSeverity LspServerLog) -> TChan J.Value -> (BSL.LazyByteString -> IO ()) -> (BSL.LazyByteString -> BSL.LazyByteString) -> IO ()
+sendServer _logger msgChan clientOut prepareMessage = do
+  forever $ do
+    msg <- atomically $ readTChan msgChan
+
+    -- We need to make sure we only send over the content of the message,
+    -- and no other tags/wrapper stuff
+    let str = J.encode msg
+    let out = prepareMessage str
+
+    clientOut out
+
+-- TODO: figure out how to re-enable
+-- This can lead to infinite recursion in logging, see https://github.com/haskell/lsp/issues/447
+-- logger <& SendMsg (TL.decodeUtf8 str) `WithSeverity` Debug
+
+-- | prepend a Content-Length header to the given message
+prependHeader :: BSL.LazyByteString -> BSL.LazyByteString
+prependHeader str =
+  BSL.concat
+    [ TL.encodeUtf8 $ TL.pack $ "Content-Length: " ++ show (BSL.length str)
+    , BSL.fromStrict _TWO_CRLF
+    , str
+    ]
+
+{- | parse Content-Length and Content-Type headers and then consume
+  input with length of the Content-Length
+-}
+parseHeaders :: Attoparsec.Parser BS.StrictByteString
+parseHeaders = do
+  try contentType <|> return ()
+  len <- contentLength
+  try contentType <|> return ()
+  _ <- string _ONE_CRLF
+  Attoparsec.take len
+ where
+  contentLength = do
+    _ <- string "Content-Length: "
+    len <- decimal
+    _ <- string _ONE_CRLF
+    return len
+
+  contentType = do
+    _ <- string "Content-Type: "
+    skipWhile (/= '\r')
+    _ <- string _ONE_CRLF
+    return ()
+
+_ONE_CRLF :: BS.StrictByteString
+_ONE_CRLF = "\r\n"
+_TWO_CRLF :: BS.StrictByteString
+_TWO_CRLF = "\r\n\r\n"
