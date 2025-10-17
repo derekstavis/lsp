@@ -33,6 +33,7 @@ import Control.Exception (finally)
 import Control.Monad
 import Control.Monad.IO.Class
 import Control.Monad.STM
+import Data.IORef
 import Data.Aeson qualified as J
 import Data.Attoparsec.ByteString qualified as Attoparsec
 import Data.Attoparsec.ByteString.Char8
@@ -334,12 +335,30 @@ withWebsocketRunServer ::
   IO ()
 withWebsocketRunServer wsConf withLspDefinition ioLogger lspLogger =
   withWebsocket ioLogger wsConf $ \inwards outwards -> do
+    -- For websockets, we need to create a stateful reader that:
+    -- 1. On first call, returns the complete message from the channel
+    -- 2. On subsequent calls, returns empty ByteString to signal EOF
+    -- This allows the parser to know when the message is complete
+    msgRef <- newIORef Nothing
+    let inwardsWithEOF = do
+          mMsg <- readIORef msgRef
+          case mMsg of
+            Nothing -> do
+              -- First call: read the message and store it
+              msg <- inwards
+              writeIORef msgRef (Just msg)
+              return msg
+            Just _ -> do
+              -- Subsequent calls: return empty to signal EOF, then reset for next message
+              writeIORef msgRef Nothing
+              return BS.empty
+
     withLspDefinition $ \lspDefinition ->
       runServerWithConfig
         ServerConfig
           { ioLogger
           , lspLogger
-          , inwards
+          , inwards = inwardsWithEOF
           , outwards
           , -- NOTE: if you run the language server on websockets, you do not
             -- need to prepend headers to requests and responses, because
